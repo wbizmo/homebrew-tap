@@ -1,0 +1,54 @@
+name: Propose verified Toolip formula
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Exact approved stable Toolip release version
+        required: true
+        type: string
+      commit:
+        description: Exact approved Toolip release source commit SHA
+        required: true
+        type: string
+      signer_workflow:
+        description: Approved wbizmo/toolip/.github/workflows release signer identity
+        required: true
+        type: string
+permissions:
+  contents: read
+  attestations: read
+jobs:
+  generate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: '24'
+      - name: Download immutable official release artifacts and verify attestation
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ inputs.version }}
+          RELEASE_COMMIT: ${{ inputs.commit }}
+          SIGNER_WORKFLOW: ${{ inputs.signer_workflow }}
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$RELEASE_COMMIT" =~ ^[a-f0-9]{40}$ ]]
+          [[ "$SIGNER_WORKFLOW" =~ ^wbizmo/toolip/\.github/workflows/[a-z0-9._-]+\.ya?ml$ ]]
+          mkdir -p "$RUNNER_TEMP/toolip-formula"
+          cd "$RUNNER_TEMP/toolip-formula"
+          for platform in darwin-x64 darwin-arm64 linux-x64 linux-arm64; do
+            gh release download "v$RELEASE_VERSION" --repo wbizmo/toolip --pattern "toolip-$RELEASE_VERSION-$platform.tar.gz"
+          done
+          node "$GITHUB_WORKSPACE/scripts/homebrew-formula.mjs" "$RELEASE_VERSION" "$RELEASE_COMMIT" "$SIGNER_WORKFLOW" toolip.rb
+          ruby -c toolip.rb
+          cat toolip.rb >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: verified-toolip-formula
+          path: ${{ runner.temp }}/toolip-formula/toolip.rb
+          if-no-files-found: error
