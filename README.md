@@ -1,23 +1,9 @@
-# Toolip Homebrew Tap
+# Toolip Homebrew tap
 
-Official planned Homebrew tap for [Toolip](https://github.com/wbizmo/toolip), maintained by **Zivora Labs**.
+Maintained by Zivora Labs, copyright Zivora Logic Ventures, MIT.
 
-**Status: preparation only.** No formula or installable v3.2.1 release artifact has been published in this repository. Do not use a Homebrew install command until verified release assets and `Formula/toolip.rb` exist.
+The formula generator in this branch creates `Formula/toolip.rb` only from the four platform-specific archives of an immutable approved stable release of `wbizmo/toolip`. It verifies release/tag identity, per-asset SHA-256, exact source commit and GitHub artifact attestations against the independently selected release workflow. It does not fabricate checksums or publish a candidate.
 
-## Release plan
+After the Toolip release gate is approved, dispatch **Propose verified Toolip formula** on the reviewed tap branch, with the exact approved version, commit and signing workflow. Download the workflow's verified formula artifact, inspect it, add it as `Formula/toolip.rb` in a separate PR, and qualify on supported macOS/Linux architectures with `brew style`, `brew audit`, `brew install`, `brew test`, offline scan, upgrade and uninstall. Review and approve the PR separately. The workflow deliberately does not write to the tap or publish anything, and requires no maintainer-owned central service/API key.
 
-Implement the formula in [v3.2.1 Batch 17 / issue #112](https://github.com/wbizmo/toolip/issues/112), after validating standalone executables and their provenance. The formula must reference immutable, approved assets with exact version, architecture and SHA-256 digest. Test on supported macOS and Linux environments before publishing.
-
-Once approved and published, the intended install command is:
-
-```sh
-brew install wbizmo/tap/toolip
-```
-
-**This command is not functional yet.** GitHub releases, npm publishing and tap formula activation remain subject to separate, explicit release approval.
-
-## License
-
-MIT License © 2026 **Zivora Logic Ventures**. Maintained by **Zivora Labs**. See [LICENSE](LICENSE).
-
-This tap contains package installation metadata, not a fork of the Toolip security engine. Toolip source and release artifacts are maintained in [wbizmo/toolip](https://github.com/wbizmo/toolip).
+After the formula is approved and merged, install via `brew install wbizmo/tap/toolip`. Uninstall via `brew uninstall toolip`. Until then this command is not advertised as available. The bundle uses its own verified Node runtime rather than a second implementation.
