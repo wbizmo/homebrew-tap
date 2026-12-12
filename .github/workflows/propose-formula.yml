@@ -20,13 +20,15 @@ permissions:
 jobs:
   generate:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
         with:
-          node-version: '24'
+          node-version: '24.24.0'
+          check-latest: false
       - name: Download immutable official release artifacts and verify attestation
         shell: bash
         env:
@@ -52,3 +54,60 @@ jobs:
           name: verified-toolip-formula
           path: ${{ runner.temp }}/toolip-formula/toolip.rb
           if-no-files-found: error
+
+  qualify:
+    needs: generate
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            platform: linux-x64
+          - runner: ubuntu-24.04-arm
+            platform: linux-arm64
+          - runner: macos-15-intel
+            platform: darwin-x64
+          - runner: macos-15
+            platform: darwin-arm64
+    steps:
+      - uses: Homebrew/actions/setup-homebrew@9938643fc0d849caeb9950072e7d54294e160eb2
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: verified-toolip-formula
+          path: formula-candidate
+      - name: Qualify verified formula on native Homebrew
+        env:
+          EXPECTED_PLATFORM: ${{ matrix.platform }}
+          EXPECTED_VERSION: ${{ inputs.version }}
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          HOMEBREW_NO_ANALYTICS: '1'
+        run: |
+          set -euo pipefail
+          case "$(uname -s):$(uname -m)" in
+            Linux:x86_64) actual=linux-x64 ;;
+            Linux:aarch64|Linux:arm64) actual=linux-arm64 ;;
+            Darwin:x86_64) actual=darwin-x64 ;;
+            Darwin:arm64) actual=darwin-arm64 ;;
+            *) exit 1 ;;
+          esac
+          test "$actual" = "$EXPECTED_PLATFORM"
+          brew tap-new wbizmo/toolip-qualification
+          TAP="$(brew --repository wbizmo/toolip-qualification)"
+          cp formula-candidate/toolip.rb "$TAP/Formula/toolip.rb"
+          FORMULA=wbizmo/toolip-qualification/toolip
+          brew style "$FORMULA"
+          brew audit --strict "$FORMULA"
+          brew install "$FORMULA"
+          test "$(toolip --version)" = "$EXPECTED_VERSION"
+          toolip self-test
+          brew test "$FORMULA"
+          FIXTURE="$(mktemp -d)"
+          printf '{"name":"toolip-homebrew-check","version":"1.0.0"}\n' > "$FIXTURE/package.json"
+          printf '{"name":"toolip-homebrew-check","version":"1.0.0","lockfileVersion":3,"packages":{"":{"name":"toolip-homebrew-check","version":"1.0.0"}}}\n' > "$FIXTURE/package-lock.json"
+          toolip scan --path "$FIXTURE" --offline --fail-on-incomplete
+          brew reinstall "$FORMULA"
+          test "$(toolip --version)" = "$EXPECTED_VERSION"
+          brew uninstall "$FORMULA"
+          if brew list --versions "$FORMULA" | grep -q .; then exit 1; fi
