@@ -106,7 +106,11 @@ jobs:
           FIXTURE="$(mktemp -d)"
           printf '{"name":"toolip-homebrew-check","version":"1.0.0"}\n' > "$FIXTURE/package.json"
           printf '{"name":"toolip-homebrew-check","version":"1.0.0","lockfileVersion":3,"packages":{"":{"name":"toolip-homebrew-check","version":"1.0.0"}}}\n' > "$FIXTURE/package-lock.json"
+          printf '.env*\n*.pem\n*.key\nnode_modules/\n' > "$FIXTURE/.gitignore"
+          git -C "$FIXTURE" init --quiet
+          git -C "$FIXTURE" add -- .gitignore package.json package-lock.json
           toolip scan --path "$FIXTURE" --offline --fail-on-incomplete
+          rm -rf "$FIXTURE"
           brew reinstall "$FORMULA"
           test "$(toolip --version)" = "$EXPECTED_VERSION"
           brew uninstall "$FORMULA"
