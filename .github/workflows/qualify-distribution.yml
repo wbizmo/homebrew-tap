@@ -171,7 +171,13 @@ jobs:
           docker buildx create --name toolip-qualification --driver docker-container --use
           docker buildx inspect --bootstrap
           mkdir -p oci-output
-          sh release-source/integrations/distribution/build-oci.sh "$TOOLIP_VERSION" "$TOOLIP_SOURCE" "$base/context" "$GITHUB_WORKSPACE/oci-output/toolip.oci.tar"
+          # The original unnamed OCI export does not populate BuildKit's default
+          # in-toto subjects. Preserve the reviewed build flags and supply a name.
+          # This is still a local archive export, not a registry push.
+          docker buildx build --platform linux/amd64,linux/arm64 --network none --provenance=mode=max --sbom=true \
+            --build-arg "TOOLIP_VERSION=$TOOLIP_VERSION" --build-arg "SOURCE_REVISION=$TOOLIP_SOURCE" \
+            --tag "ghcr.io/wbizmo/toolip:$TOOLIP_VERSION" \
+            --output "type=oci,dest=$GITHUB_WORKSPACE/oci-output/toolip.oci.tar" "$base/context"
           python3 scripts/verify-oci.py oci-output/toolip.oci.tar "$TOOLIP_SOURCE" "$TOOLIP_VERSION" | tee oci-output/verification.json
           (cd oci-output && sha256sum toolip.oci.tar > SHA256SUMS)
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
