@@ -1,0 +1,51 @@
+name: Verify public Toolip distribution
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/verify-public-release.yml']
+permissions:
+  contents: read
+jobs:
+  public:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            arch: amd64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    env:
+      IMAGE: ghcr.io/wbizmo/toolip@sha256:700afe63c32953b33355650129207d5186068131b09a326fcd69843a7263446c
+      EXPECTED_ARCH: ${{ matrix.arch }}
+    steps:
+      - name: Verify anonymous registry pull and offline CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          export DOCKER_CONFIG="$(mktemp -d)"
+          trap 'rm -rf "$DOCKER_CONFIG"' EXIT
+          printf '{}\n' > "$DOCKER_CONFIG/config.json"
+          docker pull "$IMAGE"
+          test "$(docker image inspect "$IMAGE" --format '{{.Architecture}}')" = "$EXPECTED_ARCH"
+          test "$(docker image inspect "$IMAGE" --format '{{.Config.User}}')" = '65532:65532'
+          test "$(docker image inspect "$IMAGE" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')" = '16ff7f20a7b95d41b4ced62b7fb55be2bee2f0b4'
+          flags=(--rm --network none --read-only --cap-drop ALL --security-opt=no-new-privileges --memory 1g --cpus 2 --tmpfs /tmp:rw,nosuid,nodev)
+          test "$(docker run "${flags[@]}" "$IMAGE" --version)" = '3.2.1'
+          docker run "${flags[@]}" "$IMAGE" self-test
+      - name: Compare npm public tarball to immutable release and verify provenance
+        if: matrix.arch == 'amd64'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error --retry 3 https://registry.npmjs.org/toolip/3.2.1 -o npm.json
+          jq -e '.version == "3.2.1" and .dist.shasum == "4f558fb954e8a8a26638a1fab3689a01622d95bf" and .dist.attestations.provenance.predicateType == "https://slsa.dev/provenance/v1" and ._npmUser.trustedPublisher.id == "github"' npm.json
+          curl --fail --silent --show-error --retry 3 https://registry.npmjs.org/toolip/-/toolip-3.2.1.tgz -o toolip-3.2.1.tgz
+          echo '75da7aa26b1e3394ba361d2ad952c2074572fd7cd82a3c7583a0e9dd1820286f  toolip-3.2.1.tgz' | sha256sum -c -
+          gh attestation verify toolip-3.2.1.tgz --repo wbizmo/toolip --signer-workflow wbizmo/toolip/.github/workflows/github-release.yml --source-digest 16ff7f20a7b95d41b4ced62b7fb55be2bee2f0b4 --deny-self-hosted-runners
+          echo 'Public npm tarball matches the attested immutable GitHub release.'
