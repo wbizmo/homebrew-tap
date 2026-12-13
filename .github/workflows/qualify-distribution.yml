@@ -213,11 +213,22 @@ jobs:
           text=text.replace(anchor,anchor+'RUN --network=none test "$(id -u)" = 65532 && git --version && test -r /etc/ssl/certs/ca-certificates.crt && test "$(/opt/toolip/toolip --version)" = "$TOOLIP_VERSION"\n')
           path.write_text(text)
           PY
+          # BuildKit global network=none overrides RUN network=default. Allow the
+          # package step only; independently enforce the exact two RUN instructions.
+          python3 - "$base/context/Dockerfile" <<'PY'
+          import pathlib,sys
+          lines=pathlib.Path(sys.argv[1]).read_text().splitlines()
+          runs=[line for line in lines if line.startswith("RUN ")]
+          assert len(runs)==2
+          assert runs[0]=="RUN --network=default apk --no-cache add libstdc++=16.2.0-r5 libgcc=16.2.0-r5"
+          assert runs[1].startswith("RUN --network=none test ")
+          assert lines.index(runs[0]) < next(i for i,line in enumerate(lines) if line.startswith("COPY ")) < lines.index(runs[1])
+          PY
           cp "$base/context/Dockerfile" oci-output/Dockerfile
           # The original unnamed OCI export does not populate BuildKit's default
           # in-toto subjects. Preserve the reviewed build flags and supply a name.
           # This is still a local archive export, not a registry push.
-          docker buildx build --platform linux/amd64,linux/arm64 --network none --provenance=mode=max --sbom=true \
+          docker buildx build --platform linux/amd64,linux/arm64 --network default --provenance=mode=max --sbom=true \
             --build-arg "TOOLIP_VERSION=$TOOLIP_VERSION" --build-arg "SOURCE_REVISION=$TOOLIP_SOURCE" \
             --tag "ghcr.io/wbizmo/toolip:$TOOLIP_VERSION" \
             --output "type=oci,dest=$GITHUB_WORKSPACE/oci-output/toolip.oci.tar" "$base/context"
