@@ -68,6 +68,6 @@ The tap uses official immutable GitHub release archives, SHA-256 checksums and v
 
 ## License
 
-The tap tooling is licensed under [MIT](LICENSE). Toolip itself is distributed under the [PolyForm Noncommercial License 1.0.0](https://github.com/wbizmo/toolip/blob/v3.2.1/LICENSE).
+Toolip and its Homebrew tap are licensed under the [PolyForm Noncommercial License 1.0.0](LICENSE).
 
 Built and maintained by [Zivora Labs](https://www.zivoralabs.xyz/).
