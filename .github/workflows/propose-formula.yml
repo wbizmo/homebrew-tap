@@ -60,7 +60,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
         include:
           - runner: ubuntu-latest
@@ -93,6 +93,8 @@ jobs:
             *) exit 1 ;;
           esac
           test "$actual" = "$EXPECTED_PLATFORM"
+          git config --global user.name 'Toolip Qualification CI'
+          git config --global user.email '41898282+github-actions[bot]@users.noreply.github.com'
           brew tap-new wbizmo/toolip-qualification
           TAP="$(brew --repository wbizmo/toolip-qualification)"
           cp formula-candidate/toolip.rb "$TAP/Formula/toolip.rb"
