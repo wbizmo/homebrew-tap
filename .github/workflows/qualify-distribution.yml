@@ -171,6 +171,28 @@ jobs:
           docker buildx create --name toolip-qualification --driver docker-container --use
           docker buildx inspect --bootstrap
           mkdir -p oci-output
+          # Resolve the official current Debian 13 SCM index once; build by immutable digest.
+          upstream=docker.io/library/buildpack-deps:trixie-scm
+          digest="$(docker buildx imagetools inspect "$upstream" | awk '/^Digest:/ && !found { print $2; found=1 }')"
+          [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+          pinned="$upstream@$digest"
+          docker buildx imagetools inspect --raw "$pinned" > oci-output/base-index.json
+          python3 - <<'PY'
+          import json
+          index=json.load(open('oci-output/base-index.json'))
+          platforms={(m.get('platform',{}).get('os'),m.get('platform',{}).get('architecture')) for m in index['manifests']}
+          assert {('linux','amd64'),('linux','arm64')} <= platforms
+          PY
+          printf '%s\n' "$pinned" | tee oci-output/base-reference.txt
+          python3 - "$base/context/Dockerfile" "$pinned" <<'PY'
+          import pathlib,sys
+          path=pathlib.Path(sys.argv[1])
+          text=path.read_text()
+          old='FROM buildpack-deps:bookworm-scm@sha256:c1074fbc2283024832adb97a9dab3f7717bbbb49e606cd00ccbfcdcb4ca92c8d'
+          assert text.count(old)==1
+          path.write_text(text.replace(old,'FROM '+sys.argv[2]))
+          PY
+          cp "$base/context/Dockerfile" oci-output/Dockerfile
           # The original unnamed OCI export does not populate BuildKit's default
           # in-toto subjects. Preserve the reviewed build flags and supply a name.
           # This is still a local archive export, not a registry push.
@@ -212,6 +234,7 @@ jobs:
           name: toolip-oci-qualified-candidate
           path: oci-output
       - name: Load and verify native image
+        id: native_load
         env:
           ARCH: ${{ matrix.architecture }}
         run: |
@@ -223,8 +246,35 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y skopeo
           skopeo --override-os linux --override-arch "$ARCH" copy "oci-archive:$PWD/oci-output/toolip.oci.tar" docker-daemon:toolip-qualification:3.2.1
-          test "$(docker image inspect --format '{{.Id}}' toolip-qualification:3.2.1)" = "$(python3 -c 'import json,sys;print(json.load(open("actual.json"))["platforms"][sys.argv[1]]["config"])' "$ARCH")"
-          test "$(docker image inspect --format '{{.Config.User}}' toolip-qualification:3.2.1)" = '65532:65532'
+          # OCI-to-Docker conversion can rewrite the config serialization.
+          # Verify the content-addressed source and all loaded runtime fields and layer diff IDs.
+          docker image inspect toolip-qualification:3.2.1 > loaded-image.json
+          python3 - "$ARCH" <<'PY'
+          import hashlib,json,sys,tarfile
+          arch=sys.argv[1]
+          verified=json.load(open('actual.json'))['platforms'][arch]
+          digest=verified['config']
+          with tarfile.open('oci-output/toolip.oci.tar','r:') as tar:
+              member=next(m for m in tar if m.name.removeprefix('./')=='blobs/sha256/'+digest[7:])
+              raw=tar.extractfile(member).read()
+          assert 'sha256:'+hashlib.sha256(raw).hexdigest()==digest
+          expected=json.loads(raw)
+          loaded=json.load(open('loaded-image.json'))[0]
+          assert loaded['Architecture']==expected['architecture']==arch
+          assert loaded['Os']==expected['os']=='linux'
+          assert loaded['RootFS']['Type']==expected['rootfs']['type']=='layers'
+          assert loaded['RootFS']['Layers']==expected['rootfs']['diff_ids'], 'Layer diff IDs changed'
+          a,b=expected['config'],loaded['Config']
+          fields=set(a)|set(b)
+          # Docker exposes legacy/default-null fields not present in OCI config.
+          for field in sorted(fields):
+              if a.get(field)!=b.get(field):
+                  if a.get(field) in (None,False,'',[],{}) and b.get(field) in (None,False,'',[],{}): continue
+                  raise ValueError('Imported runtime config differs: '+field)
+          assert b['User']=='65532:65532'
+          assert b['Entrypoint']==['/opt/toolip/toolip']
+          print('Verified OCI config digest:',digest,'Docker image ID:',loaded['Id'])
+          PY
       - name: Scan the exact native image for vulnerabilities
         env:
           TRIVY_PLATFORM: ${{ matrix.trivy_platform }}
@@ -251,6 +301,7 @@ jobs:
               sys.exit('High or critical vulnerabilities require review before promotion')
           PY
       - name: Exercise non-root, read-only offline runtime
+        if: ${{ !cancelled() && steps.native_load.outcome == 'success' }}
         run: |
           set -euo pipefail
           image=toolip-qualification:3.2.1
