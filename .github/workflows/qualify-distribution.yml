@@ -158,11 +158,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash scripts/fetch-toolip-release.sh linux-x64 linux-arm64
-      - name: Enable ARM64 emulation for offline package installation
+      - name: Enable ARM64 emulation for dependency installation and preflight
         uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130
         with:
           platforms: arm64
-      - name: Build network-isolated multi-platform OCI archive
+      - name: Build authenticated multi-platform OCI archive
         shell: bash
         run: |
           set -euo pipefail
@@ -175,10 +175,10 @@ jobs:
           docker buildx create --name toolip-qualification --driver docker-container --use
           docker buildx inspect --bootstrap
           mkdir -p oci-output
-          # Resolve the public glibc Git developer image once; build by immutable digest.
+          # Pin the public glibc Git developer image which passed the vulnerability gate.
           # The released launcher requires /bin/sh and dirname; Git is required for feature parity.
           upstream=cgr.dev/chainguard/git:latest-glibc-dev
-          digest="$(docker buildx imagetools inspect "$upstream" | awk '/^Digest:/ && !found { print $2; found=1 }')"
+          digest=sha256:7f131b19659a0a840887f80a4934501950b54e13ea91308ef2f7f0b8b40598ef
           [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
           pinned="$upstream@$digest"
           docker buildx imagetools inspect --raw "$pinned" > oci-output/base-index.json
@@ -197,23 +197,20 @@ jobs:
           assert text.count(old)==1
           path.write_text(text.replace(old,'FROM '+sys.argv[2]))
           PY
-          # Fetch only authenticated distro packages in a separate acquisition step.
-          # The final BuildKit build installs them offline and records their package database.
-          for arch in amd64 arm64; do
-            mkdir -p "$base/context/packages/$arch"
-            docker run --rm --platform "linux/$arch" --user 0:0 --entrypoint /bin/sh \
-              --mount "type=bind,src=$base/context/packages/$arch,dst=/packages" "$pinned" \
-              -ec 'apk --no-cache fetch --recursive --output /packages libstdc++ libgcc'
-            sudo chown -R "$(id -u):$(id -g)" "$base/context/packages/$arch"
-            (cd "$base/context/packages/$arch" && sha256sum -- *.apk) > "oci-output/runtime-packages-$arch.sha256"
-          done
+          # Use the base image's trusted repository and its signed index for
+          # package authentication, not detached local APK files.
+          # Networking is permitted only for this pinned dependency transaction,
+          # before any Toolip runtime files enter the image.
           python3 - "$base/context/Dockerfile" <<'PY'
           import pathlib,sys
           path=pathlib.Path(sys.argv[1])
           text=path.read_text()
           anchor='ARG TARGETARCH\n'
           assert text.count(anchor)==1
-          text=text.replace(anchor,anchor+'USER 0:0\nRUN --mount=type=bind,source=packages/${TARGETARCH},target=/packages,ro apk --no-network --no-cache add /packages/*.apk\n')
+          text=text.replace(anchor,anchor+'USER 0:0\nRUN --network=default apk --no-cache add libstdc++=16.2.0-r5 libgcc=16.2.0-r5\n')
+          anchor='USER 65532:65532\n'
+          assert text.count(anchor)==1
+          text=text.replace(anchor,anchor+'RUN --network=none test "$(id -u)" = 65532 && git --version && test -r /etc/ssl/certs/ca-certificates.crt && test "$(/opt/toolip/toolip --version)" = "$TOOLIP_VERSION"\n')
           path.write_text(text)
           PY
           cp "$base/context/Dockerfile" oci-output/Dockerfile
