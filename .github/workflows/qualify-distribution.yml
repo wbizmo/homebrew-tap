@@ -1,0 +1,270 @@
+name: Qualify Toolip standalone and OCI distribution
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/qualify-distribution.yml'
+      - 'scripts/verify-oci.py'
+      - 'scripts/fetch-toolip-release.sh'
+  workflow_dispatch:
+permissions:
+  contents: read
+  attestations: read
+concurrency:
+  group: toolip-distribution-3.2.1
+  cancel-in-progress: false
+env:
+  TOOLIP_VERSION: '3.2.1'
+  TOOLIP_SOURCE: '16ff7f20a7b95d41b4ced62b7fb55be2bee2f0b4'
+  TOOLIP_SIGNER: 'wbizmo/toolip/.github/workflows/github-release.yml'
+jobs:
+  installer:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            platform: linux-x64
+          - runner: ubuntu-24.04-arm
+            platform: linux-arm64
+          - runner: macos-15-intel
+            platform: darwin-x64
+          - runner: macos-15
+            platform: darwin-arm64
+          - runner: windows-latest
+            platform: win32-x64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: wbizmo/toolip
+          ref: '16ff7f20a7b95d41b4ced62b7fb55be2bee2f0b4'
+          path: release-source
+          persist-credentials: false
+      - name: Authenticate official release archive
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          bash scripts/fetch-toolip-release.sh "$PLATFORM"
+      - name: Install, scan and exercise refusal paths (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          case "$(uname -s):$(uname -m)" in
+            Linux:x86_64) test "$PLATFORM" = linux-x64 ;;
+            Linux:aarch64|Linux:arm64) test "$PLATFORM" = linux-arm64 ;;
+            Darwin:x86_64) test "$PLATFORM" = darwin-x64 ;;
+            Darwin:arm64) test "$PLATFORM" = darwin-arm64 ;;
+            *) exit 1 ;;
+          esac
+          test "$(git -C release-source rev-parse HEAD)" = "$TOOLIP_SOURCE"
+          base="$(mktemp -d)"
+          chmod 700 "$base"
+          trap 'rm -rf "$base"' EXIT
+          archive="$GITHUB_WORKSPACE/release-assets/toolip-$TOOLIP_VERSION-$PLATFORM.tar.gz"
+          digest="$(cat "$archive.sha256")"
+          installer="$GITHUB_WORKSPACE/release-source/integrations/distribution/install.sh"
+          path_before="$PATH"
+          if sh "$installer" "$archive" "$(printf '%064d' 0)" "$TOOLIP_VERSION" "$base/bad"; then exit 1; fi
+          test ! -e "$base/bad"
+          sh "$installer" "$archive" "$digest" "$TOOLIP_VERSION" "$base/$TOOLIP_VERSION"
+          test "$PATH" = "$path_before"
+          cli="$base/$TOOLIP_VERSION/toolip"
+          test "$("$cli" --version)" = "$TOOLIP_VERSION"
+          "$cli" self-test
+          if sh "$installer" "$archive" "$digest" "$TOOLIP_VERSION" "$base/$TOOLIP_VERSION"; then exit 1; fi
+          mkdir "$base/fixture"
+          printf '{"name":"toolip-install-check","version":"1.0.0"}\n' > "$base/fixture/package.json"
+          printf '{"name":"toolip-install-check","version":"1.0.0","lockfileVersion":3,"packages":{"":{"name":"toolip-install-check","version":"1.0.0"}}}\n' > "$base/fixture/package-lock.json"
+          printf '.env*\n*.pem\n*.key\nnode_modules/\n' > "$base/fixture/.gitignore"
+          git -C "$base/fixture" init --quiet
+          git -C "$base/fixture" add -- .gitignore package.json package-lock.json
+          "$cli" scan --path "$base/fixture" --offline --fail-on-incomplete
+          sh "$installer" "$archive" "$digest" "$TOOLIP_VERSION" "$base/reinstall"
+          test "$("$base/reinstall/toolip" --version)" = "$TOOLIP_VERSION"
+          rm -rf "$base/$TOOLIP_VERSION" "$base/reinstall"
+          test ! -e "$base/$TOOLIP_VERSION"
+      - name: Install, scan and exercise refusal paths (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ((git -C release-source rev-parse HEAD) -cne $env:TOOLIP_SOURCE) { throw 'Source mismatch' }
+          if ($env:PROCESSOR_ARCHITECTURE -ne 'AMD64') { throw 'Wrong architecture' }
+          $base = Join-Path $env:RUNNER_TEMP ('Toolip qualification ' + [Guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path $base | Out-Null
+          try {
+            $archive = Join-Path $env:GITHUB_WORKSPACE "release-assets/toolip-$env:TOOLIP_VERSION-win32-x64.zip"
+            $digest = (Get-Content -Raw "$archive.sha256").Trim()
+            $installer = Join-Path $env:GITHUB_WORKSPACE 'release-source/integrations/distribution/install.ps1'
+            $dest = Join-Path $base $env:TOOLIP_VERSION
+            $bad = Join-Path $base 'bad'
+            $rejected = $false
+            try { & $installer -Archive $archive -Sha256 ('0'*64) -Version $env:TOOLIP_VERSION -Destination $bad } catch { $rejected = $true }
+            if (-not $rejected -or (Test-Path -LiteralPath $bad)) { throw 'Bad digest accepted' }
+            $before = $env:PATH
+            & $installer -Archive $archive -Sha256 $digest -Version $env:TOOLIP_VERSION -Destination $dest
+            if ($env:PATH -cne $before) { throw 'PATH changed' }
+            $cli = Join-Path $dest 'toolip.cmd'
+            if ((& $cli --version) -cne $env:TOOLIP_VERSION -or $LASTEXITCODE -ne 0) { throw 'Version mismatch' }
+            & $cli self-test
+            if ($LASTEXITCODE -ne 0) { throw 'Self-test failed' }
+            $rejected = $false
+            try { & $installer -Archive $archive -Sha256 $digest -Version $env:TOOLIP_VERSION -Destination $dest } catch { $rejected = $true }
+            if (-not $rejected) { throw 'Existing destination accepted' }
+            $fixture = Join-Path $base 'fixture'
+            New-Item -ItemType Directory -Path $fixture | Out-Null
+            '{"name":"toolip-install-check","version":"1.0.0"}' | Set-Content -Encoding utf8NoBOM (Join-Path $fixture 'package.json')
+            '{"name":"toolip-install-check","version":"1.0.0","lockfileVersion":3,"packages":{"":{"name":"toolip-install-check","version":"1.0.0"}}}' | Set-Content -Encoding utf8NoBOM (Join-Path $fixture 'package-lock.json')
+            @('.env*','*.pem','*.key','node_modules/') | Set-Content -Encoding utf8NoBOM (Join-Path $fixture '.gitignore')
+            git -C $fixture init --quiet
+            if ($LASTEXITCODE -ne 0) { throw 'Git init failed' }
+            git -C $fixture add -- .gitignore package.json package-lock.json
+            if ($LASTEXITCODE -ne 0) { throw 'Git add failed' }
+            & $cli scan --path $fixture --offline --fail-on-incomplete
+            if ($LASTEXITCODE -ne 0) { throw 'Offline scan failed' }
+            $reinstall = Join-Path $base 'reinstall'
+            & $installer -Archive $archive -Sha256 $digest -Version $env:TOOLIP_VERSION -Destination $reinstall
+            if ((& (Join-Path $reinstall 'toolip.cmd') --version) -cne $env:TOOLIP_VERSION -or $LASTEXITCODE -ne 0) { throw 'Reinstall failed' }
+            Remove-Item -LiteralPath $dest,$reinstall -Recurse -Force
+            if (Test-Path -LiteralPath $dest) { throw 'Uninstall failed' }
+          } finally {
+            if (Test-Path -LiteralPath $base) { Remove-Item -LiteralPath $base -Recurse -Force }
+          }
+  oci-build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: wbizmo/toolip
+          ref: '16ff7f20a7b95d41b4ced62b7fb55be2bee2f0b4'
+          path: release-source
+          persist-credentials: false
+      - name: Authenticate both Linux archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/fetch-toolip-release.sh linux-x64 linux-arm64
+      - name: Build network-isolated multi-platform OCI archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C release-source rev-parse HEAD)" = "$TOOLIP_SOURCE"
+          base="$(mktemp -d)"
+          chmod 700 "$base"
+          a="$GITHUB_WORKSPACE/release-assets/toolip-$TOOLIP_VERSION-linux-x64.tar.gz"
+          b="$GITHUB_WORKSPACE/release-assets/toolip-$TOOLIP_VERSION-linux-arm64.tar.gz"
+          sh release-source/integrations/distribution/prepare-oci-context.sh "$TOOLIP_VERSION" "$base/context" amd64 "$a" "$(cat "$a.sha256")" arm64 "$b" "$(cat "$b.sha256")"
+          docker buildx create --name toolip-qualification --driver docker-container --use
+          docker buildx inspect --bootstrap
+          mkdir -p oci-output
+          sh release-source/integrations/distribution/build-oci.sh "$TOOLIP_VERSION" "$TOOLIP_SOURCE" "$base/context" "$GITHUB_WORKSPACE/oci-output/toolip.oci.tar"
+          python3 scripts/verify-oci.py oci-output/toolip.oci.tar "$TOOLIP_SOURCE" "$TOOLIP_VERSION" | tee oci-output/verification.json
+          (cd oci-output && sha256sum toolip.oci.tar > SHA256SUMS)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: toolip-oci-qualified-candidate
+          path: oci-output/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+  oci-native:
+    needs: oci-build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            architecture: amd64
+            trivy_platform: Linux-64bit
+            trivy_sha256: c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6
+          - runner: ubuntu-24.04-arm
+            architecture: arm64
+            trivy_platform: Linux-ARM64
+            trivy_sha256: fd74c0251b136a68532f1cdbe38c3a52c2da1b4f11b0b81f643babfbc36ca595
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: toolip-oci-qualified-candidate
+          path: oci-output
+      - name: Load and verify native image
+        env:
+          ARCH: ${{ matrix.architecture }}
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "$(case "$ARCH" in amd64) echo x86_64;; arm64) echo aarch64;; esac)"
+          (cd oci-output && sha256sum -c SHA256SUMS)
+          python3 scripts/verify-oci.py oci-output/toolip.oci.tar "$TOOLIP_SOURCE" "$TOOLIP_VERSION" > actual.json
+          cmp actual.json oci-output/verification.json
+          sudo apt-get update -qq
+          sudo apt-get install -y skopeo
+          skopeo --override-os linux --override-arch "$ARCH" copy "oci-archive:$PWD/oci-output/toolip.oci.tar" docker-daemon:toolip-qualification:3.2.1
+          test "$(docker image inspect --format '{{.Id}}' toolip-qualification:3.2.1)" = "$(python3 -c 'import json,sys;print(json.load(open("actual.json"))["platforms"][sys.argv[1]]["config"])' "$ARCH")"
+          test "$(docker image inspect --format '{{.Config.User}}' toolip-qualification:3.2.1)" = '65532:65532'
+      - name: Scan the exact native image for vulnerabilities
+        env:
+          TRIVY_PLATFORM: ${{ matrix.trivy_platform }}
+          TRIVY_SHA256: ${{ matrix.trivy_sha256 }}
+        run: |
+          set -euo pipefail
+          name="trivy_0.77.0_$TRIVY_PLATFORM.tar.gz"
+          curl --fail --silent --show-error --location --retry 3 "https://github.com/aquasecurity/trivy/releases/download/v0.77.0/$name" -o "$name"
+          printf '%s  %s\n' "$TRIVY_SHA256" "$name" | sha256sum -c -
+          mkdir -p scanner scan-report
+          tar -xzf "$name" -C scanner trivy
+          scanner/trivy image --image-src docker --scanners vuln --format json --output scan-report/vulnerabilities.json --exit-code 0 toolip-qualification:3.2.1
+          python3 - <<'PY'
+          import json,sys
+          report=json.load(open('scan-report/vulnerabilities.json'))
+          results=report.get('Results',[])
+          if not results or not any(r.get('Class')=='os-pkgs' for r in results):
+              sys.exit('Missing operating-system vulnerability coverage')
+          findings=[v for r in results for v in (r.get('Vulnerabilities') or [])]
+          blocking=[v for v in findings if v.get('Severity') in ('HIGH','CRITICAL')]
+          print('Vulnerabilities:',len(findings),'high/critical:',len(blocking))
+          if blocking:
+              for v in blocking: print(v.get('VulnerabilityID'),v.get('PkgName'),v.get('Severity'),v.get('FixedVersion'))
+              sys.exit('High or critical vulnerabilities require review before promotion')
+          PY
+      - name: Exercise non-root, read-only offline runtime
+        run: |
+          set -euo pipefail
+          image=toolip-qualification:3.2.1
+          flags=(--rm --network none --read-only --cap-drop ALL --security-opt=no-new-privileges --memory 1g --cpus 2 --tmpfs /tmp:rw,nosuid,nodev)
+          test "$(docker run "${flags[@]}" "$image" --version)" = "$TOOLIP_VERSION"
+          docker run "${flags[@]}" "$image" self-test
+          test "$(docker run "${flags[@]}" --entrypoint /usr/bin/id "$image" -u)" = 65532
+          fixture="$(mktemp -d)"
+          printf '{"name":"toolip-oci-check","version":"1.0.0"}\n' > "$fixture/package.json"
+          printf '{"name":"toolip-oci-check","version":"1.0.0","lockfileVersion":3,"packages":{"":{"name":"toolip-oci-check","version":"1.0.0"}}}\n' > "$fixture/package-lock.json"
+          printf '.env*\n*.pem\n*.key\nnode_modules/\n' > "$fixture/.gitignore"
+          git -C "$fixture" init --quiet
+          git -C "$fixture" add -- .gitignore package.json package-lock.json
+          sudo chown -R 65532:65532 "$fixture"
+          docker run "${flags[@]}" --mount "type=bind,src=$fixture,dst=/workspace,readonly" "$image" scan --offline --fail-on-incomplete
+          sudo rm -rf "$fixture"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: oci-vulnerability-report-${{ matrix.architecture }}
+          path: scan-report/
+          if-no-files-found: ignore
+          retention-days: 30
