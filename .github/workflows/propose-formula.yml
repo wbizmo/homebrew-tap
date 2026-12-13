@@ -29,6 +29,8 @@ jobs:
         with:
           node-version: '24.24.0'
           check-latest: false
+      - name: Test formula rendering
+        run: node --test scripts/homebrew-formula.test.mjs
       - name: Download immutable official release artifacts and verify attestation
         shell: bash
         env:
