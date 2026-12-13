@@ -171,8 +171,9 @@ jobs:
           docker buildx create --name toolip-qualification --driver docker-container --use
           docker buildx inspect --bootstrap
           mkdir -p oci-output
-          # Resolve the official current Debian 13 SCM index once; build by immutable digest.
-          upstream=docker.io/library/buildpack-deps:trixie-scm
+          # Resolve the public glibc Git developer image once; build by immutable digest.
+          # The released launcher requires /bin/sh and dirname; Git is required for feature parity.
+          upstream=cgr.dev/chainguard/git:latest-glibc-dev
           digest="$(docker buildx imagetools inspect "$upstream" | awk '/^Digest:/ && !found { print $2; found=1 }')"
           [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
           pinned="$upstream@$digest"
@@ -286,13 +287,15 @@ jobs:
           printf '%s  %s\n' "$TRIVY_SHA256" "$name" | sha256sum -c -
           mkdir -p scanner scan-report
           tar -xzf "$name" -C scanner trivy
-          scanner/trivy image --image-src docker --scanners vuln --format json --output scan-report/vulnerabilities.json --exit-code 0 toolip-qualification:3.2.1
+          scanner/trivy image --image-src docker --scanners vuln --list-all-pkgs --format json --output scan-report/vulnerabilities.json --exit-code 0 toolip-qualification:3.2.1
           python3 - <<'PY'
           import json,sys
           report=json.load(open('scan-report/vulnerabilities.json'))
           results=report.get('Results',[])
-          if not results or not any(r.get('Class')=='os-pkgs' for r in results):
-              sys.exit('Missing operating-system vulnerability coverage')
+          os_results=[r for r in results if r.get('Class')=='os-pkgs']
+          if not os_results or not any(r.get('Packages') for r in os_results):
+              sys.exit('Missing operating-system package inventory and vulnerability coverage')
+          print('OS package inventory:',sum(len(r.get('Packages') or []) for r in os_results))
           findings=[v for r in results for v in (r.get('Vulnerabilities') or [])]
           blocking=[v for v in findings if v.get('Severity') in ('HIGH','CRITICAL')]
           print('Vulnerabilities:',len(findings),'high/critical:',len(blocking))
@@ -308,7 +311,9 @@ jobs:
           flags=(--rm --network none --read-only --cap-drop ALL --security-opt=no-new-privileges --memory 1g --cpus 2 --tmpfs /tmp:rw,nosuid,nodev)
           test "$(docker run "${flags[@]}" "$image" --version)" = "$TOOLIP_VERSION"
           docker run "${flags[@]}" "$image" self-test
-          test "$(docker run "${flags[@]}" --entrypoint /usr/bin/id "$image" -u)" = 65532
+          test "$(docker run "${flags[@]}" --entrypoint /bin/sh "$image" -c 'id -u')" = 65532
+          docker run "${flags[@]}" --entrypoint /bin/sh "$image" -c 'command -v dirname && git --version && test -r /etc/ssl/certs/ca-certificates.crt'
+          docker run "${flags[@]}" --entrypoint /opt/toolip/runtime/node "$image" -e 'if (process.getuid() !== 65532) process.exit(1)'
           fixture="$(mktemp -d)"
           printf '{"name":"toolip-oci-check","version":"1.0.0"}\n' > "$fixture/package.json"
           printf '{"name":"toolip-oci-check","version":"1.0.0","lockfileVersion":3,"packages":{"":{"name":"toolip-oci-check","version":"1.0.0"}}}\n' > "$fixture/package-lock.json"
