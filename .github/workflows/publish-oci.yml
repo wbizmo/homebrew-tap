@@ -1,0 +1,85 @@
+name: Publish qualified Toolip OCI image
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+  packages: write
+concurrency:
+  group: toolip-oci-3.2.1-publication
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+      QUALIFIED_RUN: '49104781577'
+      QUALIFIED_SHA: '5492477f8ba07df19bcdd4f8d736c29199911bb2'
+      ARTIFACT_ID: '16671689502'
+      ARTIFACT_SHA: 'a4be9e287d1f0fe8246b72740eec00fc57ee1ffaf32d86d82326fc3677fda59a'
+      EXPECTED_INDEX: 'sha256:700afe63c32953b33355650129207d5186068131b09a326fcd69843a7263446c'
+      SOURCE: '16ff7f20a7b95d41b4ced62b7fb55be2bee2f0b4'
+      IMAGE: ghcr.io/wbizmo/toolip:3.2.1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: '5492477f8ba07df19bcdd4f8d736c29199911bb2'
+          persist-credentials: false
+      - name: Verify exact successful qualification and archive identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$QUALIFIED_SHA"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$QUALIFIED_RUN" > run.json
+          jq -e --arg sha "$QUALIFIED_SHA" '.head_sha == $sha and .head_branch == "main" and .conclusion == "success" and .run_attempt == 1 and .path == ".github/workflows/qualify-distribution.yml"' run.json
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$QUALIFIED_RUN/jobs?per_page=100" > jobs.json
+          jq -e '.total_count == 8 and ([.jobs[] | select(.conclusion == "success")] | length) == 8 and ([.jobs[] | select(.name | startswith("oci-native ("))] | length) == 2 and ([.jobs[] | select(.name == "oci-build")] | length) == 1' jobs.json
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID" > artifact.json
+          jq -e --arg sha "$ARTIFACT_SHA" --arg head "$QUALIFIED_SHA" --argjson run "$QUALIFIED_RUN" '.name == "toolip-oci-qualified-candidate" and .expired == false and .digest == ("sha256:" + $sha) and .workflow_run.id == $run and .workflow_run.head_sha == $head' artifact.json
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID/zip" > candidate.zip
+          printf '%s  %s\n' "$ARTIFACT_SHA" candidate.zip | sha256sum -c -
+          python3 - <<'PY'
+          import pathlib,zipfile
+          wanted={'toolip.oci.tar','SHA256SUMS','verification.json'}
+          with zipfile.ZipFile('candidate.zip') as z:
+              assert all(z.namelist().count(n)==1 for n in wanted)
+              for name in wanted:
+                  with z.open(name) as src, pathlib.Path(name).open('xb') as dst:
+                      import shutil
+                      shutil.copyfileobj(src,dst)
+          PY
+          test "$(wc -l < SHA256SUMS)" = 1
+          grep -Ex '[a-f0-9]{64}  toolip.oci.tar' SHA256SUMS
+          sha256sum -c SHA256SUMS
+          python3 scripts/verify-oci.py toolip.oci.tar "$SOURCE" 3.2.1 > verified.json
+          cmp verified.json verification.json
+          jq -e --arg digest "$EXPECTED_INDEX" '.index == $digest' verified.json
+      - name: Install registry transport
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y skopeo
+      - name: Promote without rebuilding or replacing a conflicting tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          auth="$(mktemp)"
+          rm -f "$auth"
+          trap 'rm -f "$auth"' EXIT
+          printf '%s' "$GH_TOKEN" | skopeo login --authfile "$auth" --username "$GITHUB_ACTOR" --password-stdin ghcr.io
+          if skopeo inspect --authfile "$auth" --raw "docker://$IMAGE" > existing.json 2> inspect.err; then
+            test "sha256:$(sha256sum existing.json | cut -d ' ' -f1)" = "$EXPECTED_INDEX" || { echo 'Refusing to overwrite a different published image'; exit 1; }
+            echo 'Exact qualified image already published.'
+          else
+            cat inspect.err
+            grep -Eiq 'manifest unknown|manifest_unknown|name unknown|name_unknown' inspect.err || { echo 'Registry state uncertain; refusing publication'; exit 1; }
+            skopeo copy --all --preserve-digests --dest-authfile "$auth" "oci-archive:$PWD/toolip.oci.tar" "docker://$IMAGE"
+          fi
+          skopeo inspect --authfile "$auth" --raw "docker://$IMAGE" > remote-index.json
+          test "sha256:$(sha256sum remote-index.json | cut -d ' ' -f1)" = "$EXPECTED_INDEX"
+          # Round-trip the entire registry graph, including attestation manifests.
+          skopeo copy --all --preserve-digests --src-authfile "$auth" "docker://$IMAGE" "oci-archive:$PWD/remote.oci.tar"
+          python3 scripts/verify-oci.py remote.oci.tar "$SOURCE" 3.2.1 > remote-verification.json
+          cmp verified.json remote-verification.json
+          printf 'Published and verified: %s@%s\n' "$IMAGE" "$EXPECTED_INDEX" | tee -a "$GITHUB_STEP_SUMMARY"
