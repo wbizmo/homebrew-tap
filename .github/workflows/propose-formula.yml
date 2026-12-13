@@ -99,6 +99,8 @@ jobs:
           TAP="$(brew --repository wbizmo/toolip-qualification)"
           cp formula-candidate/toolip.rb "$TAP/Formula/toolip.rb"
           FORMULA=wbizmo/toolip-qualification/toolip
+          # Trust only the locally generated, attestation-verified candidate formula.
+          brew trust --formula "$FORMULA"
           brew style "$FORMULA"
           brew audit --strict "$FORMULA"
           brew install "$FORMULA"
