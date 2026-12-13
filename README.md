@@ -17,7 +17,7 @@ Install Toolip on macOS or Linux with Homebrew. Toolip helps developers find sec
 
 ## Installation
 
-The Homebrew formula for Toolip 3.2.1 is undergoing native platform qualification. Once published, install it with:
+Install the current stable release of Toolip:
 
 ```sh
 brew install wbizmo/tap/toolip
@@ -25,7 +25,9 @@ toolip --version
 toolip self-test
 ```
 
-For immediate access, download a [standalone release](https://github.com/wbizmo/toolip/releases/tag/v3.2.1).
+If Homebrew requests explicit trust for the tap, run `brew tap wbizmo/tap` followed by `brew trust --formula wbizmo/tap/toolip`, then retry installation.
+
+For other installation options, download a [standalone release](https://github.com/wbizmo/toolip/releases/tag/v3.2.1).
 
 ## Supported platforms
 
